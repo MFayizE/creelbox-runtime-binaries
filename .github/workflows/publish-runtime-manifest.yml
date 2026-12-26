@@ -1,0 +1,383 @@
+name: Publish Runtime Manifest
+
+# Four jobs, each with the least privilege it needs:
+#   plan     - resolves the Creelbox commit and decides draft vs. published.
+#   generate - runs Creelbox's generator and validator with a read-only token
+#              and zero secrets.
+#   sign     - gated by the protected release-signing environment; signs with
+#              openssl only and never checks out or runs Creelbox code.
+#   publish  - the only job with contents: write; verifies signatures, publishes
+#              v1 + v2 manifests, and verifies /releases/latest/download/.
+
+on:
+  workflow_dispatch:
+    inputs:
+      creelbox_ref:
+        description: Creelbox branch, tag or commit (default main)
+        required: false
+        default: ''
+      publish_latest:
+        description: Publish as latest release even from a non-main creelbox_ref (still requires release-signing approval)
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: '17 7 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  CREELBOX_REPO: MFayizE/Creelbox
+  CREELBOX_PUBLISH_REF: main
+  CREELBOX_REPO_PATH: Creelbox
+  RUNTIME_MANIFEST_DIR: dist/runtime-binaries
+  RUNTIME_INDEX_FILES: runtime-index-v1.json runtime-index-v1.sig runtime-index-v2.json runtime-index-v2.sig
+  # Must match src/main/services/binary/RuntimeBinaryTrust.ts in Creelbox.
+  RUNTIME_INDEX_PUBLIC_KEY: |
+    -----BEGIN PUBLIC KEY-----
+    MCowBQYDK2VwAyEAlDqVTVStOqtF3TASksBg7gdxtTDFpaO+J/LIM6CApMw=
+    -----END PUBLIC KEY-----
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan runtime manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      creelbox_ref: ${{ steps.plan.outputs.creelbox_ref }}
+      creelbox_sha: ${{ steps.plan.outputs.creelbox_sha }}
+      draft: ${{ steps.plan.outputs.draft }}
+    steps:
+      - name: Resolve Creelbox commit and release mode
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREELBOX_REF: ${{ inputs.creelbox_ref || env.CREELBOX_PUBLISH_REF }}
+          PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          set -euo pipefail
+
+          if [ "$CREELBOX_REF" = "$CREELBOX_PUBLISH_REF" ]; then
+            sha="$(gh api "repos/$CREELBOX_REPO/branches/$CREELBOX_PUBLISH_REF" --jq .commit.sha)"
+          else
+            sha="$(gh api "repos/$CREELBOX_REPO/commits/$CREELBOX_REF" --jq .sha)"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not resolve Creelbox ref '$CREELBOX_REF'"; exit 1; }
+
+          if [ "$GITHUB_REF" = refs/heads/main ] && { [ "$CREELBOX_REF" = "$CREELBOX_PUBLISH_REF" ] || [ "$PUBLISH_LATEST" = "true" ]; }; then
+            draft=false
+          else
+            draft=true
+            echo "::notice::Creelbox ref '$CREELBOX_REF' from $GITHUB_REF: creating a draft release only."
+          fi
+
+          {
+            echo "creelbox_ref=$CREELBOX_REF"
+            echo "creelbox_sha=$sha"
+            echo "draft=$draft"
+          } >> "$GITHUB_OUTPUT"
+
+  generate:
+    name: Generate and validate manifests
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out Creelbox
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CREELBOX_REPO }}
+          ref: ${{ needs.plan.outputs.creelbox_sha }}
+          path: ${{ env.CREELBOX_REPO_PATH }}
+          persist-credentials: false
+
+      - name: Check Creelbox bundled public key and Bun pin
+        id: creelbox
+        working-directory: ${{ env.CREELBOX_REPO_PATH }}
+        run: |
+          set -euo pipefail
+
+          trust=src/main/services/binary/RuntimeBinaryTrust.ts
+          if [ ! -f "$trust" ]; then
+            echo "This Creelbox commit has no $trust"
+            exit 1
+          fi
+          expected="$(printf '%s' "$RUNTIME_INDEX_PUBLIC_KEY" | sed -n '2p')"
+          if ! grep -Fq "$expected" "$trust"; then
+            echo "Creelbox bundled runtime index public key does not match RUNTIME_INDEX_PUBLIC_KEY in this workflow."
+            exit 1
+          fi
+
+          package_manager="$(jq -r '.packageManager // ""' package.json)"
+          if [[ ! "$package_manager" =~ ^bun@([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Creelbox package.json packageManager is not a pinned bun version: '$package_manager'"
+            exit 1
+          fi
+          echo "bun_version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.creelbox.outputs.bun_version }}
+
+      - name: Install Creelbox dependencies
+        working-directory: ${{ env.CREELBOX_REPO_PATH }}
+        run: bun install --frozen-lockfile
+
+      - name: Generate runtime manifests
+        working-directory: ${{ env.CREELBOX_REPO_PATH }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun scripts/build/runtimeBinaryManifest.ts generate --out "$GITHUB_WORKSPACE/$RUNTIME_MANIFEST_DIR/runtime-index-v1.json" --cache-root "$RUNNER_TEMP/creelbox-runtime-binary-manifest" --validate
+
+      - name: Validate runtime manifests
+        working-directory: ${{ env.CREELBOX_REPO_PATH }}
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE/$RUNTIME_MANIFEST_DIR"
+          for version in v1 v2; do
+            test -s "$dir/runtime-index-$version.json" || { echo "Missing runtime-index-$version.json"; exit 1; }
+            bun scripts/build/runtimeBinaryManifest.ts validate --manifest "$dir/runtime-index-$version.json" --cache-root "$RUNNER_TEMP/creelbox-runtime-binary-manifest" --smoke current
+          done
+
+      - name: Upload unsigned manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-manifests-unsigned
+          path: |
+            ${{ env.RUNTIME_MANIFEST_DIR }}/runtime-index-v1.json
+            ${{ env.RUNTIME_MANIFEST_DIR }}/runtime-index-v2.json
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign runtime manifests
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    permissions: {}
+    steps:
+      - name: Download unsigned manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runtime-manifests-unsigned
+          path: ${{ env.RUNTIME_MANIFEST_DIR }}
+
+      - name: Check manifest shape and allowed download sources
+        run: |
+          set -euo pipefail
+          dir="$RUNTIME_MANIFEST_DIR"
+          allowed='[
+            "https://github.com/yt-dlp/yt-dlp/releases/download/",
+            "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/",
+            "https://sourceforge.net/projects/yt-dlp.mirror/files/",
+            "https://github.com/MFayizE/creelbox-runtime-binaries/releases/download/ffmpeg-"
+          ]'
+          for version in 1 2; do
+            file="$dir/runtime-index-v$version.json"
+            jq -e --argjson v "$version" '.schemaVersion == $v and (.entries | type == "array" and length > 0)' "$file" >/dev/null \
+              || { echo "$file is not a non-empty schemaVersion $version index"; exit 1; }
+            bad="$(jq -r --argjson allowed "$allowed" '
+              [.entries[] | .url, (.mirrors // [] | .[] | if type == "object" then .url else . end)]
+              | map(select(type != "string"
+                  or (test("^https://[A-Za-z0-9._~/+-]+$") | not)
+                  or test("/\\.\\.?(/|$)")
+                  or (. as $u | $allowed | any(. as $p | $u | startswith($p)) | not)))
+              | .[] | tostring' "$file")"
+            if [ -n "$bad" ]; then
+              echo "$file has download URLs outside the allowed sources:"
+              printf '%s\n' "$bad"
+              exit 1
+            fi
+          done
+          jq -e '[.entries[] | select(.id == "ffmpeg")] | length > 0' "$dir/runtime-index-v2.json" >/dev/null \
+            || { echo "runtime-index-v2.json has no FFmpeg packages"; exit 1; }
+
+      - name: Sign runtime manifests with Ed25519
+        env:
+          RUNTIME_INDEX_SIGNING_KEY: ${{ secrets.RUNTIME_INDEX_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNTIME_MANIFEST_DIR"
+          key="$RUNNER_TEMP/runtime-index-signing-key.pem"
+          trap 'rm -f "$key" "$RUNNER_TEMP"/runtime-index-*.sig.bin' EXIT
+
+          secret="$(printf '%s' "$RUNTIME_INDEX_SIGNING_KEY" | tr -d '\r')"
+          if [ -z "$secret" ]; then
+            echo "RUNTIME_INDEX_SIGNING_KEY is not set"
+            exit 1
+          fi
+          if printf '%s' "$secret" | grep -q -- '-----BEGIN'; then
+            printf '%s\n' "$secret" | sed -e 's/\\n/\n/g' -e 's/^[[:space:]]*//' > "$key"
+          else
+            printf '%s' "$secret" | tr -d '[:space:]' | base64 -d > "$key"
+          fi
+
+          openssl pkey -in "$key" -pubout > "$RUNNER_TEMP/derived-public-key.pem"
+          if ! diff -q <(printf '%s\n' "$RUNTIME_INDEX_PUBLIC_KEY" | sed '/^$/d') "$RUNNER_TEMP/derived-public-key.pem" >/dev/null; then
+            echo "The signing key does not match the public key Creelbox bundles"
+            exit 1
+          fi
+
+          for version in v1 v2; do
+            bin="$RUNNER_TEMP/runtime-index-$version.sig.bin"
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "$dir/runtime-index-$version.json" -out "$bin"
+            printf '%s\n' "$(base64 -w0 "$bin")" > "$dir/runtime-index-$version.sig"
+          done
+
+      - name: Verify signatures against Creelbox public key
+        run: |
+          set -euo pipefail
+          dir="$RUNTIME_MANIFEST_DIR"
+          printf '%s\n' "$RUNTIME_INDEX_PUBLIC_KEY" > "$RUNNER_TEMP/public-key.pem"
+          for version in v1 v2; do
+            base64 -d < "$dir/runtime-index-$version.sig" > "$RUNNER_TEMP/runtime-index-$version.sig.bin"
+            openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin -in "$dir/runtime-index-$version.json" -sigfile "$RUNNER_TEMP/runtime-index-$version.sig.bin"
+          done
+
+      - name: Upload signed manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-manifests-signed
+          path: ${{ env.RUNTIME_MANIFEST_DIR }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish signed runtime manifests
+    needs: [plan, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runtime-manifests-signed
+          path: ${{ env.RUNTIME_MANIFEST_DIR }}
+
+      - name: Check the signed files
+        run: |
+          set -euo pipefail
+          dir="$RUNTIME_MANIFEST_DIR"
+          printf '%s\n' "$RUNTIME_INDEX_PUBLIC_KEY" > "$RUNNER_TEMP/public-key.pem"
+          read -r -a files <<< "$RUNTIME_INDEX_FILES"
+          actual="$(find "$dir" -mindepth 1 -printf '%f\n' | sort)"
+          expected="$(printf '%s\n' "${files[@]}" | sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "Expected exactly:"
+            printf '%s\n' "$expected"
+            echo "Got:"
+            printf '%s\n' "$actual"
+            exit 1
+          fi
+          for version in v1 v2; do
+            base64 -d < "$dir/runtime-index-$version.sig" > "$RUNNER_TEMP/sig.bin"
+            openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin -in "$dir/runtime-index-$version.json" -sigfile "$RUNNER_TEMP/sig.bin"
+          done
+
+      - name: Create and verify draft release
+        id: draft-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREELBOX_REF: ${{ needs.plan.outputs.creelbox_ref }}
+          CREELBOX_SHA: ${{ needs.plan.outputs.creelbox_sha }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag="runtime-$(date -u +'%Y.%m.%d.%H%M%S')"
+          dir="$RUNTIME_MANIFEST_DIR"
+          read -r -a expected <<< "$RUNTIME_INDEX_FILES"
+          notes="Signed runtime binary manifests for Creelbox, generated from $CREELBOX_REPO@$CREELBOX_SHA ($CREELBOX_REF). The desktop app verifies each runtime-index-v*.sig before trusting the matching runtime-index-v*.json."
+
+          assets=()
+          for name in "${expected[@]}"; do
+            test -s "$dir/$name"
+            assets+=("$dir/$name")
+          done
+
+          gh release create "$tag" \
+            "${assets[@]}" \
+            --repo "$repo" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "Creelbox runtime manifest $tag" \
+            --notes "$notes"
+
+          asset_names="$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')"
+          for name in "${expected[@]}"; do
+            printf '%s\n' "$asset_names" | grep -Fx "$name" >/dev/null
+          done
+          asset_count="$(printf '%s\n' "$asset_names" | sed '/^$/d' | wc -l | tr -d ' ')"
+          if [ "$asset_count" != "${#expected[@]}" ]; then
+            echo "Expected exactly ${#expected[@]} release assets, got $asset_count:"
+            printf '%s\n' "$asset_names"
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release as latest
+        if: needs.plan.outputs.draft == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.draft-release.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: Verify the latest release serves these manifests
+        if: needs.plan.outputs.draft == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.draft-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dir="$RUNTIME_MANIFEST_DIR"
+          served="$RUNNER_TEMP/served"
+          mkdir -p "$served"
+          printf '%s\n' "$RUNTIME_INDEX_PUBLIC_KEY" > "$RUNNER_TEMP/public-key.pem"
+
+          latest=""
+          for _ in 1 2 3 4 5 6; do
+            latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+            [ "$latest" = "$TAG" ] && break
+            sleep 10
+          done
+          if [ "$latest" != "$TAG" ]; then
+            echo "The latest release is $latest, not $TAG"
+            exit 1
+          fi
+
+          for name in $RUNTIME_INDEX_FILES; do
+            ok=false
+            for _ in 1 2 3 4 5 6; do
+              curl -fsSL --retry 3 --retry-all-errors -o "$served/$name" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$name" \
+                && cmp -s "$served/$name" "$dir/$name" && { ok=true; break; }
+              sleep 10
+            done
+            if [ "$ok" != true ]; then
+              echo "/releases/latest/download/$name does not serve the file just published"
+              exit 1
+            fi
+          done
+
+          for version in v1 v2; do
+            base64 -d < "$served/runtime-index-$version.sig" > "$RUNNER_TEMP/sig.bin"
+            openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin -in "$served/runtime-index-$version.json" -sigfile "$RUNNER_TEMP/sig.bin"
+          done
